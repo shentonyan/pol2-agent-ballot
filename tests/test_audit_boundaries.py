@@ -27,6 +27,22 @@ def election_with_votes(choices, *, n=4, quorum=0.5, rule="majority"):
     return election
 
 
+def election_with_revotes():
+    org = AgentIdentity.generate("org")
+    agent = AgentIdentity.generate("voter")
+    election = Election(ElectionConfig("E", "?", ["advance", "hold"]),
+                        build_registry(org, [agent]), org)
+    shares = election.generate_keys()
+    election.open()
+    for reason in ("first", "revised"):
+        election.accept(Envelope.cast(agent, Ballot("E", agent.agent_id, "advance", reason),
+                                      election.public_key))
+    election.close()
+    election.decrypt(shares[:2])
+    tally(election)
+    return election
+
+
 def rehash(log):
     previous = "0" * 64
     for entry in log:
@@ -66,22 +82,52 @@ def test_auditor_checks_complete_tally(field, value):
 
 
 def test_duplicate_export_cannot_replace_missing_revote():
-    org = AgentIdentity.generate("org")
-    agent = AgentIdentity.generate("voter")
-    election = Election(ElectionConfig("E", "?", ["advance", "hold"]),
-                        build_registry(org, [agent]), org)
-    shares = election.generate_keys()
-    election.open()
-    for reason in ("first", "revised"):
-        election.accept(Envelope.cast(agent, Ballot("E", agent.agent_id, "advance", reason),
-                                      election.public_key))
-    election.close()
-    election.decrypt(shares[:2])
-    tally(election)
+    election = election_with_revotes()
     envelopes = election.export_envelopes()
     assert Auditor(election.export_log(), envelopes).run().ok
     # Same export length and same final vote; the older envelope is missing.
     assert not Auditor(election.export_log(), [envelopes[1], envelopes[1]]).run().ok
+
+
+@pytest.mark.parametrize("kind,field,value", [
+    ("ballot", "revote_index", 0),
+    ("ballot", "revote_index", 2),
+    ("ballot", "revote_index", True),
+    ("ballot", "revote_index", 1.0),
+    ("close", "accepted_envelopes", 1),
+    ("close", "accepted_envelopes", 2.0),
+    ("close", "distinct_agents", 2),
+    ("close", "distinct_agents", True),
+])
+def test_auditor_checks_collector_bookkeeping(kind, field, value):
+    election = election_with_revotes()
+    log = copy.deepcopy(election.export_log())
+    if kind == "ballot":
+        entry = [e for e in log if e["kind"] == "ballot"][1]
+    else:
+        entry = next(e for e in log if e["kind"] == "close")
+    entry["payload"][field] = value
+    report = Auditor(rehash(log), election.export_envelopes()).run()
+    assert not report.ok
+    assert any(field in failure for failure in report.failures)
+
+
+@pytest.mark.parametrize("kind,field", [
+    ("ballot", "revote_index"),
+    ("close", "accepted_envelopes"),
+    ("close", "distinct_agents"),
+])
+def test_auditor_rejects_missing_collector_bookkeeping(kind, field):
+    election = election_with_revotes()
+    log = copy.deepcopy(election.export_log())
+    if kind == "ballot":
+        entry = [e for e in log if e["kind"] == "ballot"][1]
+    else:
+        entry = next(e for e in log if e["kind"] == "close")
+    del entry["payload"][field]
+    report = Auditor(rehash(log), election.export_envelopes()).run()
+    assert not report.ok
+    assert any(field in failure for failure in report.failures)
 
 
 @pytest.mark.parametrize("change", ["missing_config", "duplicate_tally", "bad_sequence",
