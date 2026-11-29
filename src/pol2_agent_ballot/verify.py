@@ -172,6 +172,27 @@ class Auditor:
         by_hash = {e["payload"]["envelope_hash"]: e for e in ballot_entries}
         if len(by_hash) != len(ballot_entries):
             r.failed("duplicate envelope hashes in log")
+        agent_ballots: Dict[str, int] = {}
+        for entry in ballot_entries:
+            aid = entry["payload"]["agent_id"]
+            expected_index = agent_ballots.get(aid, 0)
+            revote_index = entry["payload"].get("revote_index")
+            if type(revote_index) is not int or revote_index != expected_index:
+                r.failed(f"ballot revote_index for {aid[:12]} misreported: "
+                         f"expected {expected_index}, got {revote_index!r}")
+            agent_ballots[aid] = expected_index + 1
+        closes = self._entries("close")
+        if closes:
+            expected_counts = {
+                "accepted_envelopes": len(ballot_entries),
+                "distinct_agents": len(agent_ballots),
+            }
+            for name, expected in expected_counts.items():
+                value = closes[0]["payload"].get(name)
+                if type(value) is not int or value != expected:
+                    r.failed(f"close {name} misreported: expected {expected}, got {value!r}")
+        if r.failures:
+            return r
         seen: Dict[str, List[Envelope]] = {}
         exported_hashes = [env.envelope_hash for env in envelopes]
         if len(set(exported_hashes)) != len(exported_hashes):
